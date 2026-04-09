@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>CollabDraw</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: #0a0a0a;
+            overflow: hidden;
+            font-family: sans-serif;
+            user-select: none;
+            /* Subtle dot-grid background so you can see outside the canvas */
+            background-image: radial-gradient(circle, #2a2a2a 1px, transparent 1px);
+            background-size: 30px 30px;
+        }
+
+        /* Viewport — clips everything, fills the screen */
+        #viewport {
+            position: fixed;
+            inset: 0;
+            overflow: hidden;
+        }
+
+        /* Canvas wrapper — moves around when panning */
+        #canvasWrap {
+            position: absolute;
+            /* Border = the "edge" of the drawing world */
+            outline: 3px solid rgba(255,255,255,0.18);
+            box-shadow:
+                0 0 0 1px rgba(255,255,255,0.06),
+                0 0 60px rgba(0,0,0,0.8),
+                0 0 120px rgba(0,0,0,0.5);
+            border-radius: 2px;
+            /* will-change helps GPU-accelerate the pan transform */
+            will-change: transform;
+        }
+
+        canvas {
+            display: block;
+            background: #111;
+            cursor: crosshair;
+            touch-action: none;
+        }
+
+        /* ── Toolbar ── */
+        .toolbar {
+            position: fixed;
+            top: 18px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 100;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            background: rgba(18, 18, 18, 0.92);
+            backdrop-filter: blur(14px);
+            border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 50px;
+            padding: 10px 20px;
+            box-shadow: 0 4px 24px rgba(0,0,0,0.7);
+            white-space: nowrap;
+        }
+
+        .clr {
+            width: 26px;
+            height: 26px;
+            border-radius: 50%;
+            cursor: pointer;
+            border: 2px solid transparent;
+            transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s;
+            flex-shrink: 0;
+        }
+        .clr:hover  { transform: scale(1.15); }
+        .clr.active {
+            border-color: #fff;
+            transform: scale(1.22);
+            box-shadow: 0 0 10px rgba(255,255,255,0.45);
+        }
+
+        .sep {
+            width: 1px;
+            height: 22px;
+            background: rgba(255,255,255,0.12);
+        }
+
+        #clearBtn {
+            background: rgba(255,71,87,0.18);
+            color: #ff6b7a;
+            border: 1px solid rgba(255,71,87,0.3);
+            padding: 7px 14px;
+            border-radius: 20px;
+            font-size: 0.75rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        #clearBtn:hover { background: rgba(255,71,87,0.35); color: #fff; }
+
+        /* Hint shown once at bottom */
+        #hint {
+            position: fixed;
+            bottom: 24px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 100;
+            background: rgba(18,18,18,0.85);
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 30px;
+            padding: 8px 18px;
+            font-size: 0.68rem;
+            color: rgba(255,255,255,0.4);
+            letter-spacing: 0.5px;
+            transition: opacity 1s ease;
+            pointer-events: none;
+        }
+        #hint.hidden { opacity: 0; }
+
+        /* Panning cursor */
+        body.panning #canvasWrap { cursor: grab; }
+        body.panning canvas      { cursor: grab; }
+    </style>
+</head>
+<body>
+
+<div class="toolbar">
+    <div class="clr active" data-color="#ff4757" style="background:#ff4757" title="Red"></div>
+    <div class="clr"        data-color="#2ed573" style="background:#2ed573" title="Green"></div>
+    <div class="clr"        data-color="#1e90ff" style="background:#1e90ff" title="Blue"></div>
+    <div class="clr"        data-color="#ffd32a" style="background:#ffd32a" title="Yellow"></div>
+    <div class="sep"></div>
+    <button id="clearBtn">🗑 Clear</button>
+</div>
+
+<div id="hint">✌️ Two fingers to pan &nbsp;|&nbsp; 👆 One finger to draw</div>
+
+<div id="viewport">
+    <div id="canvasWrap">
+        <canvas id="canvas"></canvas>
+    </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+
+<script>
+// ─── Firebase ────────────────────────────────────────────────────────────────
+firebase.initializeApp({
+    apiKey:            "AIzaSyBamw4TuenMP2dN3wYsXWBFY0GAWGorVcY",
+    authDomain:        "first-project-42fe3.firebaseapp.com",
+    databaseURL:       "https://first-project-42fe3-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId:         "first-project-42fe3",
+    storageBucket:     "first-project-42fe3.appspot.com",
+    messagingSenderId: "417899299857",
+    appId:             "1:417899299857:web:871f7f69a422dcb09c9db0"
+});
+const db         = firebase.database();
+const strokesRef = db.ref("collab/strokes");
+const clearRef   = db.ref("collab/clearedAt");
+
+// ─── Fixed canvas size — SAME on every device ─────────────────────────────────
+// All users share this coordinate space regardless of screen size.
+// Pan around to see different parts.
+const CW = 2200;   // canvas width  in px
+const CH = 1400;   // canvas height in px
+
+const canvas = document.getElementById("canvas");
+const ctx    = canvas.getContext("2d");
+canvas.width  = CW;
+canvas.height = CH;
+
+// ─── Pan state ────────────────────────────────────────────────────────────────
+let panX = 0;
+let panY = 0;
+
+const wrap = document.getElementById("canvasWrap");
+
+function applyPan() {
+    wrap.style.transform = `translate(${panX}px, ${panY}px)`;
+}
+
+// Keep canvas visible — don't pan so far the canvas leaves the screen
+function clampPan() {
+    const margin = 80; // min px of canvas that must stay visible
+    panX = Math.min(window.innerWidth  - margin, Math.max(margin - CW, panX));
+    panY = Math.min(window.innerHeight - margin, Math.max(margin - CH, panY));
+}
+
+// Center the canvas on load
+function centerCanvas() {
+    panX = Math.round((window.innerWidth  - CW) / 2);
+    panY = Math.round((window.innerHeight - CH) / 2);
+    clampPan();
+    applyPan();
+}
+centerCanvas();
+window.addEventListener("resize", centerCanvas);
+
+// ─── Drawing state ────────────────────────────────────────────────────────────
+let drawing      = false;
+let lastX        = 0;
+let lastY        = 0;
+let currentColor = "#ff4757";
+const localKeys  = new Set();
+
+// Convert screen coords → canvas coords (accounting for pan)
+function toCanvas(clientX, clientY) {
+    return { x: clientX - panX, y: clientY - panY };
+}
+
+function drawLine(x1, y1, x2, y2, color) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth   = 4;
+    ctx.lineCap     = "round";
+    ctx.lineJoin    = "round";
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+}
+
+function pushStroke(x1, y1, x2, y2) {
+    const ref = strokesRef.push({ x1, y1, x2, y2, color: currentColor });
+    localKeys.add(ref.key);
+}
+
+// ─── Mouse — draw ─────────────────────────────────────────────────────────────
+canvas.addEventListener("mousedown", e => {
+    drawing = true;
+    const p = toCanvas(e.clientX, e.clientY);
+    lastX = p.x; lastY = p.y;
+});
+canvas.addEventListener("mouseup",  () => drawing = false);
+canvas.addEventListener("mouseout", () => drawing = false);
+canvas.addEventListener("mousemove", e => {
+    if (!drawing) return;
+    const p = toCanvas(e.clientX, e.clientY);
+    drawLine(lastX, lastY, p.x, p.y, currentColor);
+    pushStroke(lastX, lastY, p.x, p.y);
+    lastX = p.x; lastY = p.y;
+});
+
+// ─── Touch — 1 finger = draw, 2 fingers = pan ────────────────────────────────
+let panStartMidX = 0;
+let panStartMidY = 0;
+let panStartX    = 0;
+let panStartY    = 0;
+let isPanning    = false;
+
+canvas.addEventListener("touchstart", e => {
+    e.preventDefault();
+
+    if (e.touches.length === 1) {
+        // Single finger → draw
+        isPanning = false;
+        drawing   = true;
+        const p   = toCanvas(e.touches[0].clientX, e.touches[0].clientY);
+        lastX = p.x; lastY = p.y;
+
+    } else if (e.touches.length === 2) {
+        // Two fingers → pan
+        drawing   = false;
+        isPanning = true;
+        document.body.classList.add("panning");
+        panStartMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        panStartMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        panStartX    = panX;
+        panStartY    = panY;
+    }
+}, { passive: false });
+
+canvas.addEventListener("touchmove", e => {
+    e.preventDefault();
+
+    if (e.touches.length === 1 && drawing) {
+        const p = toCanvas(e.touches[0].clientX, e.touches[0].clientY);
+        drawLine(lastX, lastY, p.x, p.y, currentColor);
+        pushStroke(lastX, lastY, p.x, p.y);
+        lastX = p.x; lastY = p.y;
+
+    } else if (e.touches.length === 2 && isPanning) {
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        panX = panStartX + (midX - panStartMidX);
+        panY = panStartY + (midY - panStartMidY);
+        clampPan();
+        applyPan();
+    }
+}, { passive: false });
+
+canvas.addEventListener("touchend", e => {
+    if (e.touches.length === 0) {
+        drawing   = false;
+        isPanning = false;
+        document.body.classList.remove("panning");
+    } else if (e.touches.length === 1) {
+        // Lifted one finger while panning → stop panning, maybe resume draw
+        isPanning = false;
+        document.body.classList.remove("panning");
+        drawing   = false; // require fresh tap to draw
+    }
+}, { passive: false });
+
+canvas.addEventListener("touchcancel", () => {
+    drawing = false; isPanning = false;
+    document.body.classList.remove("panning");
+}, { passive: false });
+
+// ─── Firebase realtime sync ───────────────────────────────────────────────────
+strokesRef.on("child_added", snap => {
+    if (localKeys.has(snap.key)) { localKeys.delete(snap.key); return; }
+    const d = snap.val();
+    drawLine(d.x1, d.y1, d.x2, d.y2, d.color);
+});
+
+let initDone = false;
+clearRef.on("value", snap => {
+    if (!initDone) { initDone = true; return; }
+    if (snap.val()) ctx.clearRect(0, 0, CW, CH);
+});
+
+// ─── Clear button ─────────────────────────────────────────────────────────────
+document.getElementById("clearBtn").addEventListener("click", () => {
+    ctx.clearRect(0, 0, CW, CH);
+    strokesRef.remove();
+    clearRef.set(Date.now());
+});
+
+// ─── Color picker ─────────────────────────────────────────────────────────────
+document.querySelectorAll(".clr").forEach(el => {
+    el.addEventListener("click", () => {
+        currentColor = el.dataset.color;
+        document.querySelectorAll(".clr").forEach(c => c.classList.remove("active"));
+        el.classList.add("active");
+    });
+});
+
+// ─── Hint — hide after 4 seconds ─────────────────────────────────────────────
+setTimeout(() => document.getElementById("hint").classList.add("hidden"), 4000);
+</script>
+</body>
+</html>
